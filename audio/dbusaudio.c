@@ -553,9 +553,7 @@ dbus_audio_register_listener(AudioMixengBackend *s,
 
     GDBusConnectionFlags flags =
         G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER;
-#ifdef WIN32
     flags |= G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_ALLOW_ANONYMOUS;
-#endif
 
     listener_conn =
         g_dbus_connection_new_sync(

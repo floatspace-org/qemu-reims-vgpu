@@ -419,9 +419,7 @@ dbus_display_add_client(int csock, Error **errp)
         G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_SERVER |
         G_DBUS_CONNECTION_FLAGS_DELAY_MESSAGE_PROCESSING;
 
-#ifdef WIN32
     flags |= G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_ALLOW_ANONYMOUS;
-#endif
 
     g_dbus_connection_new(G_IO_STREAM(conn),
                           guid,
