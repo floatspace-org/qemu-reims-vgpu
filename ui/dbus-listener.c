@@ -95,6 +95,7 @@ struct _DBusDisplayListener {
     guint32 cursor_serial_to_discard;
 
     QemuDmaBuf *scanout_dmabuf;
+    unsigned int gl_block;
 };
 
 G_DEFINE_TYPE(DBusDisplayListener, dbus_display_listener, G_TYPE_OBJECT)
@@ -229,7 +230,7 @@ static void dbus_update_gl_cb(GObject *source_object,
 #ifdef CONFIG_GBM
     success = qemu_dbus_display1_listener_call_update_dmabuf_finish(
         ddl->proxy, res, &gerr);
-    if (!success) {
+    if (!success && ddl->dcl.con) {
         error_report("Failed to call update: %s", gerr->message);
     }
 #endif
@@ -237,16 +238,19 @@ static void dbus_update_gl_cb(GObject *source_object,
 #ifdef WIN32
     success = qemu_dbus_display1_listener_win32_d3d11_call_update_texture2d_finish(
         ddl->d3d11_proxy, res, &gerr);
-    if (!success) {
+    if (!success && ddl->dcl.con) {
         error_report("Failed to call update: %s", gerr->message);
     }
 
-    if (!d3d_texture2d_acquire0(ddl->d3d_texture, &err)) {
+    if (ddl->dcl.con && !d3d_texture2d_acquire0(ddl->d3d_texture, &err)) {
         error_report_err(err);
     }
 #endif
 
-    qemu_console_hw_gl_block(ddl->dcl.con, false);
+    if (ddl->dcl.con && ddl->gl_block > 0) {
+        ddl->gl_block--;
+        qemu_console_hw_gl_block(ddl->dcl.con, false);
+    }
     g_object_unref(ddl);
 }
 #endif
@@ -256,6 +260,10 @@ static void dbus_call_update_gl(DisplayChangeListener *dcl,
 {
 #if defined(CONFIG_GBM) || defined(WIN32)
     DBusDisplayListener *ddl = container_of(dcl, DBusDisplayListener, dcl);
+
+    if (!ddl->dcl.con) {
+        return;
+    }
 #endif
 
     trace_dbus_update_gl(x, y, w, h);
@@ -263,6 +271,7 @@ static void dbus_call_update_gl(DisplayChangeListener *dcl,
     glFlush();
 #ifdef CONFIG_GBM
     qemu_console_hw_gl_block(ddl->dcl.con, true);
+    ddl->gl_block++;
     qemu_dbus_display1_listener_call_update_dmabuf(ddl->proxy,
         x, y, w, h,
         G_DBUS_CALL_FLAGS_NONE,
@@ -284,8 +293,10 @@ static void dbus_call_update_gl(DisplayChangeListener *dcl,
         qemu_console_hw_gl_block(ddl->dcl.con, true);
         if (!d3d_texture2d_release0(ddl->d3d_texture, &err)) {
             error_report_err(err);
+            qemu_console_hw_gl_block(ddl->dcl.con, false);
             return;
         }
+        ddl->gl_block++;
         qemu_dbus_display1_listener_win32_d3d11_call_update_texture2d(
             ddl->d3d11_proxy,
             x, y, w, h,
@@ -896,7 +907,7 @@ static void dbus_gl_gfx_switch(DisplayChangeListener *dcl,
 
     ddl->ds = new_surface;
     ddl->ds_share = SHARE_KIND_NONE;
-    if (ddl->ds) {
+    if (ddl->ds && ddl->ds->texture) {
         int width = surface_width(ddl->ds);
         int height = surface_height(ddl->ds);
 
@@ -985,12 +996,29 @@ const DisplayChangeListenerOps dbus_dcl_ops = {
     .dpy_cursor_define       = dbus_cursor_define,
 };
 
+void
+dbus_display_listener_unregister(DBusDisplayListener *ddl)
+{
+    QemuConsole *con = ddl->dcl.con;
+
+    qemu_console_unregister_listener(&ddl->dcl);
+    ddl->dcl.con = NULL;
+    ddl->scanout_dmabuf = NULL;
+    ddl->console = NULL;
+    if (con) {
+        while (ddl->gl_block > 0) {
+            ddl->gl_block--;
+            qemu_console_hw_gl_block(con, false);
+        }
+    }
+}
+
 static void
 dbus_display_listener_dispose(GObject *object)
 {
     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(object);
 
-    qemu_console_unregister_listener(&ddl->dcl);
+    dbus_display_listener_unregister(ddl);
     g_clear_object(&ddl->conn);
     g_clear_pointer(&ddl->bus_name, g_free);
     g_clear_object(&ddl->proxy);
@@ -1209,8 +1237,10 @@ dbus_conn_closed(GDBusConnection *conn,
     DBusDisplayListener *ddl = DBUS_DISPLAY_LISTENER(user_data);
 
     if (ddl->dbus_filter) {
-        g_dbus_connection_remove_filter(ddl->conn, ddl->dbus_filter);
+        guint filter_id = ddl->dbus_filter;
+
         ddl->dbus_filter = 0;
+        g_dbus_connection_remove_filter(conn, filter_id);
     }
 }
 
@@ -1296,7 +1326,8 @@ dbus_display_listener_new(const char *bus_name,
     }
 
     ddl->dbus_filter = g_dbus_connection_add_filter(conn, dbus_filter, g_object_ref(ddl), g_object_unref);
-    g_signal_connect(conn, "closed", G_CALLBACK(dbus_conn_closed), ddl);
+    g_signal_connect_object(conn, "closed",
+                            G_CALLBACK(dbus_conn_closed), ddl, 0);
     ddl->bus_name = g_strdup(bus_name);
     ddl->conn = conn;
     ddl->console = console;
@@ -1320,13 +1351,26 @@ dbus_display_listener_new(const char *bus_name,
      */
     qemu_console_listener_set_refresh(&ddl->dcl, 1000 / 60);
 #ifdef CONFIG_OPENGL
-    if (display_opengl && ddl->ds) {
-        /*
-         * Clients (libmks) only import the scanout on UpdateDMABUF; an idle
-         * guest would leave a late-attaching client black until its next frame.
-         */
-        dbus_call_update_gl(&ddl->dcl, 0, 0,
-                            surface_width(ddl->ds), surface_height(ddl->ds));
+    if (display_opengl) {
+        int width = 0;
+        int height = 0;
+
+        if (ddl->scanout_dmabuf) {
+            width = qemu_dmabuf_get_width(ddl->scanout_dmabuf);
+            height = qemu_dmabuf_get_height(ddl->scanout_dmabuf);
+        } else if (qemu_console_has_gl(con) &&
+                   (!qemu_console_surface(con) ||
+                    (ddl->ds && ddl->ds->texture))) {
+            width = qemu_console_get_width(con, 0);
+            height = qemu_console_get_height(con, 0);
+        }
+        if (width > 0 && height > 0) {
+            /*
+             * Clients (libmks) only import the scanout on UpdateDMABUF; an idle
+             * guest would leave a late-attaching client black until its next frame.
+             */
+            dbus_call_update_gl(&ddl->dcl, 0, 0, width, height);
+        }
     }
 #endif
 

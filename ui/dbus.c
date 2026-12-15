@@ -218,6 +218,7 @@ dbus_display_remove_console(DBusDisplay *dd, QemuConsole *con)
     for (guint i = 0; i < dd->consoles->len; i++) {
         DBusDisplayConsole *ddc = g_ptr_array_index(dd->consoles, i);
         if (dbus_display_console_get_qemu_console(ddc) == con) {
+            dbus_display_console_unregister_listeners(ddc);
             if (display_opengl) {
                 qemu_console_set_display_gl_ctx(con, NULL);
             }

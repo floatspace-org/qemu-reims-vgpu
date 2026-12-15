@@ -90,6 +90,9 @@ dbus_display_console_get_index(DBusDisplayConsole *ddc);
 QemuConsole *
 dbus_display_console_get_qemu_console(DBusDisplayConsole *ddc);
 
+void
+dbus_display_console_unregister_listeners(DBusDisplayConsole *ddc);
+
 extern const DisplayChangeListenerOps dbus_console_dcl_ops;
 
 #define DBUS_DISPLAY_TYPE_LISTENER dbus_display_listener_get_type()
@@ -103,6 +106,9 @@ DBusDisplayListener *
 dbus_display_listener_new(const char *bus_name,
                           GDBusConnection *conn,
                           DBusDisplayConsole *console);
+
+void
+dbus_display_listener_unregister(DBusDisplayListener *ddl);
 
 DBusDisplayConsole *
 dbus_display_listener_get_console(DBusDisplayListener *ddl);

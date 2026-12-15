@@ -149,6 +149,18 @@ dbus_display_console_init(DBusDisplayConsole *object)
     ddc->listeners = g_ptr_array_new_with_free_func(g_object_unref);
 }
 
+void
+dbus_display_console_unregister_listeners(DBusDisplayConsole *ddc)
+{
+    if (!ddc->listeners) {
+        return;
+    }
+    for (guint i = 0; i < ddc->listeners->len; i++) {
+        DBusDisplayListener *ddl = g_ptr_array_index(ddc->listeners, i);
+        dbus_display_listener_unregister(ddl);
+    }
+}
+
 static void
 dbus_display_console_dispose(GObject *object)
 {
@@ -156,6 +168,7 @@ dbus_display_console_dispose(GObject *object)
 
     qemu_input_led_notifier_remove(&ddc->led_notifier);
     qemu_console_unregister_listener(&ddc->dcl);
+    dbus_display_console_unregister_listeners(ddc);
     qemu_remove_mouse_mode_change_notifier(&ddc->mouse_mode_notifier);
     g_clear_object(&ddc->iface_ui_info);
     g_clear_object(&ddc->iface_touch);
@@ -182,8 +195,13 @@ listener_vanished_cb(DBusDisplayListener *listener)
     DBusDisplayConsole *ddc = dbus_display_listener_get_console(listener);
     const char *name = dbus_display_listener_get_bus_name(listener);
 
+    if (!ddc) {
+        return;
+    }
+
     trace_dbus_listener_vanished(name);
 
+    dbus_display_listener_unregister(listener);
     g_ptr_array_remove_fast(ddc->listeners, listener);
     qkbd_state_lift_all_keys(ddc->kbd);
 }
@@ -331,9 +349,9 @@ dbus_console_register_listener(DBusDisplayConsole *ddc,
     }
 
     g_ptr_array_add(ddc->listeners, listener);
-    g_object_connect(listener_conn,
-                     "swapped-signal::closed", listener_vanished_cb, listener,
-                     NULL);
+    g_signal_connect_object(listener_conn, "closed",
+                            G_CALLBACK(listener_vanished_cb),
+                            listener, G_CONNECT_SWAPPED);
 
     trace_dbus_registered_listener(sender);
     return DBUS_METHOD_INVOCATION_HANDLED;
