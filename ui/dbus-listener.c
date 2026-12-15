@@ -1314,6 +1314,11 @@ dbus_display_listener_new(const char *bus_name,
     }
 #endif
     qemu_console_register_listener(con, &ddl->dcl, ops);
+    /*
+     * Poll at 60 Hz so plain-surface consoles (e.g. reims-graphics-pci)
+     * read back frames at 60 fps instead of the 30 ms default.
+     */
+    qemu_console_listener_set_refresh(&ddl->dcl, 1000 / 60);
 #ifdef CONFIG_OPENGL
     if (display_opengl && ddl->ds) {
         /*
