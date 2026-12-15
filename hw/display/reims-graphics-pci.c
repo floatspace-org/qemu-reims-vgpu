@@ -82,8 +82,14 @@
  * than RVG_WINDOW_RATIO_STEP_MAX pixels either way is refused (43:18 steps by
  * 688x288). With no window (REIMS_VGPU_WINDOW "0", or another display of
  * QEMU's), each display offers the guest its size of the resolution property
- * as its mode, or its shape's opening size, at 60 Hz (the config's headless
- * mode, or with several sizes each display's own).
+ * as its mode, or its shape's opening size, at the `refresh-hz` property's
+ * rate (60 Hz by default, 1 to 500 Hz; ignored when the library opens a window).
+ * When headless with OpenGL enabled (`display_opengl`, e.g. `-display
+ * dbus,gl=on`), each display exports rendered frames as dma-bufs to its
+ * console instead of polling via read-back; once dma-bufs flow, `gfx_update`
+ * skips the read-back (QMP `screendump` may show the last read-back image, or
+ * remain at the placeholder if none ran), while non-GL displays (such as VNC)
+ * and the period before the first dma-buf keep the pool-thread read-back.
  * A window's input reaches the guest through its display's console. A
  * console shows what its display shows, read back from the library on a
  * thread of the device's pool at each of its updates
@@ -161,6 +167,7 @@
 #include "reims-graphics-pci-prefault.h"
 #include "reims-pointer.h"
 #include "ui/console.h"
+#include "ui/dmabuf.h"
 #include "ui/input.h"
 #include <reims_vgpu.h>
 
@@ -261,6 +268,27 @@ typedef struct ReimsGraphicsHead {
     DisplaySurface *surface; /* the console's, which the reads fill */
     uint8_t *pixels;        /* the last read's buffer, kept for the next */
     size_t pixels_length;
+
+    /* Headless dma-buf export state (frame_lock: callback <-> BH/teardown) */
+    QemuMutex frame_lock;
+    QEMUBH *frame_bh;
+    bool frame_closed;
+    bool has_incoming;
+    RvgDisplayFrame incoming;
+    int32_t staged_fds[RVG_DMABUF_RING_MAX];
+    uint64_t staged_gen[RVG_DMABUF_RING_MAX];
+
+    /* BQL-protected dma-buf scanout ring state */
+    QemuDmaBuf *dmabufs[RVG_DMABUF_RING_MAX];
+    uint64_t slot_gen[RVG_DMABUF_RING_MAX];
+    bool dmabuf_active;
+    bool gl_blocked;
+    int32_t displayed_slot;
+    uint64_t displayed_gen;
+    int32_t inflight_slot;
+    uint64_t inflight_gen;
+    int32_t pending_slot;
+    uint64_t pending_gen;
 } ReimsGraphicsHead;
 
 struct ReimsGraphicsPCIState {
@@ -322,6 +350,7 @@ struct ReimsGraphicsPCIState {
      */
     char *resolution;
     uint32_t displays; /* the property: 1 to RVG_GRAPHICS_DISPLAYS_MAX */
+    uint32_t refresh_hz; /* headless refresh rate in Hz (1..500; ignored with window) */
     /*
      * The `connected` property: display i is plugged in where bit i is set;
      * 0 for no connected state. BQL protected; after realize it changes only
@@ -2477,7 +2506,7 @@ static void reims_graphics_pci_read_done_bh(void *opaque)
                       "%s: rvg_graphics_device_read_display_at %u: %s\n",
                       TYPE_REIMS_GRAPHICS_PCI, head->index,
                       rvg_status_message(job->status));
-    } else if (head->con) {
+    } else if (head->con && !head->dmabuf_active) {
         if (!surface || surface_width(surface) != job->width ||
             surface_height(surface) != job->height) {
             /* The console frees the surface it had. */
@@ -2531,14 +2560,260 @@ static void reims_graphics_pci_read_bound(void *opaque)
     qemu_console_hw_update_done(head->con);
 }
 
+static void reims_graphics_pci_release_slot(ReimsGraphicsHead *head,
+                                            int32_t *slot, uint64_t *gen,
+                                            const char *reason)
+{
+    ReimsGraphicsPCIState *s = head->s;
+
+    if (*slot < 0) {
+        return;
+    }
+    if (s->device) {
+        trace_reims_graphics_frame_release(head->index, (uint32_t)*slot, *gen,
+                                           reason);
+        rvg_graphics_device_release_frame(s->device, head->index,
+                                          (uint32_t)*slot, *gen);
+    }
+    *slot = -1;
+    *gen = 0;
+}
+
+static void reims_graphics_pci_emit_slot(ReimsGraphicsHead *head,
+                                         uint32_t slot, uint64_t gen)
+{
+    QemuDmaBuf *dmabuf = head->dmabufs[slot];
+    uint32_t w = qemu_dmabuf_get_width(dmabuf);
+    uint32_t h = qemu_dmabuf_get_height(dmabuf);
+
+    assert(bql_locked());
+    assert(!head->gl_blocked);
+    assert(head->inflight_slot < 0);
+
+    head->dmabuf_active = true;
+    head->inflight_slot = (int32_t)slot;
+    head->inflight_gen = gen;
+
+    trace_reims_graphics_frame_emit(head->index, slot, gen, w, h);
+    qemu_console_gl_scanout_dmabuf(head->con, dmabuf);
+    qemu_console_gl_update(head->con, 0, 0, w, h);
+}
+
+static void reims_graphics_pci_frame_bh(void *opaque)
+{
+    ReimsGraphicsHead *head = opaque;
+    ReimsGraphicsPCIState *s = head->s;
+    RvgDisplayFrame frame = { 0 };
+    bool have_frame = false;
+    bool closed;
+    int32_t staged_fd = -1;
+
+    assert(bql_locked());
+    WITH_QEMU_LOCK_GUARD(&head->frame_lock) {
+        closed = head->frame_closed;
+        if (!closed && head->has_incoming) {
+            frame = head->incoming;
+            head->has_incoming = false;
+            have_frame = true;
+            if (head->staged_fds[frame.slot_id] >= 0 &&
+                head->staged_gen[frame.slot_id] == frame.generation) {
+                staged_fd = head->staged_fds[frame.slot_id];
+                head->staged_fds[frame.slot_id] = -1;
+                head->staged_gen[frame.slot_id] = 0;
+            }
+        }
+    }
+    if (closed) {
+        return;
+    }
+    if (!s->device || !head->con || !qemu_console_has_gl(head->con)) {
+        if (staged_fd >= 0) {
+            close(staged_fd);
+        }
+        if (have_frame && s->device) {
+            trace_reims_graphics_frame_release(head->index, frame.slot_id,
+                                               frame.generation, "no-gl");
+            rvg_graphics_device_release_frame(s->device, head->index,
+                                              frame.slot_id,
+                                              frame.generation);
+        }
+        reims_graphics_pci_release_slot(head, &head->pending_slot,
+                                        &head->pending_gen, "no-gl");
+        return;
+    }
+
+    if (have_frame) {
+        uint32_t slot = frame.slot_id;
+
+        if (!head->dmabufs[slot] ||
+            head->slot_gen[slot] != frame.generation) {
+            if (head->dmabufs[slot]) {
+                qemu_console_gl_release_dmabuf(head->con,
+                                               head->dmabufs[slot]);
+                qemu_dmabuf_free(head->dmabufs[slot]);
+                head->dmabufs[slot] = NULL;
+                head->slot_gen[slot] = 0;
+            }
+            if (staged_fd < 0) {
+                trace_reims_graphics_frame_release(head->index, slot,
+                                                   frame.generation,
+                                                   "missing-fd");
+                rvg_graphics_device_release_frame(s->device, head->index, slot,
+                                                  frame.generation);
+                goto emit_pending;
+            }
+            head->dmabufs[slot] = qemu_dmabuf_new(
+                frame.width, frame.height,
+                &frame.offset, &frame.stride,
+                0, 0, frame.width, frame.height,
+                frame.fourcc, frame.modifier,
+                &staged_fd, 1, false, frame.y0_top != 0);
+            head->slot_gen[slot] = frame.generation;
+        } else if (staged_fd >= 0) {
+            close(staged_fd);
+        }
+
+        reims_graphics_pci_release_slot(head, &head->pending_slot,
+                                        &head->pending_gen, "superseded");
+        if (head->gl_blocked) {
+            head->pending_slot = (int32_t)slot;
+            head->pending_gen = frame.generation;
+            return;
+        }
+        reims_graphics_pci_emit_slot(head, slot, frame.generation);
+        return;
+    }
+
+emit_pending:
+    if (!head->gl_blocked && head->pending_slot >= 0) {
+        uint32_t slot = (uint32_t)head->pending_slot;
+        uint64_t gen = head->pending_gen;
+
+        head->pending_slot = -1;
+        head->pending_gen = 0;
+        if (head->dmabufs[slot] && head->slot_gen[slot] == gen) {
+            reims_graphics_pci_emit_slot(head, slot, gen);
+        } else {
+            trace_reims_graphics_frame_release(head->index, slot, gen,
+                                               "stale-pending");
+            rvg_graphics_device_release_frame(s->device, head->index, slot,
+                                              gen);
+        }
+    }
+}
+
+/*
+ * The library's frame_ready, on the display's headless export worker thread
+ * (no BQL held): stashes any new fd for (slot_id, generation), hands the
+ * latest frame to the head's BH, and immediately releases any superseded
+ * unconsumed frame.
+ */
+static void reims_graphics_pci_frame_ready_cb(void *ctx,
+                                              const RvgDisplayFrame *frame)
+{
+    ReimsGraphicsPCIState *s = ctx;
+    ReimsGraphicsHead *head;
+    int32_t stale_fd = -1;
+    int32_t fd;
+
+    assert(!bql_locked());
+    if (!frame || frame->struct_size < sizeof(*frame)) {
+        return;
+    }
+    fd = frame->dmabuf_fd;
+    if (frame->display >= s->displays ||
+        frame->slot_id >= RVG_DMABUF_RING_MAX) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return;
+    }
+    head = &s->heads[frame->display];
+    WITH_QEMU_LOCK_GUARD(&head->frame_lock) {
+        RvgDisplayFrame superseded = { 0 };
+        bool had_superseded;
+
+        if (head->frame_closed) {
+            stale_fd = fd;
+        } else {
+            if (fd >= 0) {
+                stale_fd = head->staged_fds[frame->slot_id];
+                head->staged_fds[frame->slot_id] = fd;
+                head->staged_gen[frame->slot_id] = frame->generation;
+            }
+            had_superseded = head->has_incoming;
+            if (had_superseded) {
+                superseded = head->incoming;
+            }
+            head->incoming = *frame;
+            head->incoming.dmabuf_fd = -1;
+            head->has_incoming = true;
+            trace_reims_graphics_frame_ready(
+                frame->display, frame->slot_id, frame->generation,
+                frame->width, frame->height, fd, had_superseded);
+            if (had_superseded && s->device) {
+                trace_reims_graphics_frame_release(
+                    head->index, superseded.slot_id, superseded.generation,
+                    "incoming-superseded");
+                rvg_graphics_device_release_frame(s->device, head->index,
+                                                  superseded.slot_id,
+                                                  superseded.generation);
+            }
+            qemu_bh_schedule(head->frame_bh);
+        }
+    }
+    if (stale_fd >= 0) {
+        close(stale_fd);
+    }
+}
+
+static void reims_graphics_pci_gl_block(void *opaque, bool block)
+{
+    ReimsGraphicsHead *head = opaque;
+    ReimsGraphicsPCIState *s = head->s;
+    bool closed;
+
+    assert(bql_locked());
+    head->gl_blocked = block;
+    trace_reims_graphics_gl_block(head->index, block, head->inflight_slot,
+                                  head->displayed_slot, head->pending_slot);
+    if (block) {
+        return;
+    }
+    if (head->inflight_slot >= 0) {
+        reims_graphics_pci_release_slot(head, &head->displayed_slot,
+                                        &head->displayed_gen, "replaced");
+        head->displayed_slot = head->inflight_slot;
+        head->displayed_gen = head->inflight_gen;
+        head->inflight_slot = -1;
+        head->inflight_gen = 0;
+    }
+    if (head->pending_slot >= 0) {
+        WITH_QEMU_LOCK_GUARD(&head->frame_lock) {
+            closed = head->frame_closed;
+        }
+        if (!closed && s->device && head->con &&
+            qemu_console_has_gl(head->con)) {
+            qemu_bh_schedule(head->frame_bh);
+        } else {
+            reims_graphics_pci_release_slot(head, &head->pending_slot,
+                                            &head->pending_gen, "dropped");
+        }
+    }
+}
+
 /*
  * QEMU's display system asks for a console's surface: a display change
- * listener's refresh, or a screendump of its head. A read of the head's
- * display starts, unless one is under way, and signals the update done; it
- * reads what the display shows when it runs. An update while a read is under
- * way waits for it, but for REIMS_GRAPHICS_PCI_READ_LATE_MS from its start at
- * most: once it is late, an update is done at once
- * (reims_graphics_pci_read_bound). Each display's reads are its own.
+ * listener's refresh, or a screendump of its head. While dma-buf frames are
+ * flowing on this head (dmabuf_active), skip the pool-thread read-back (QMP
+ * screendump may then show the last read-back image or placeholder); non-GL
+ * displays (such as VNC) and heads before their first dma-buf keep the
+ * read-back fallback. Otherwise a read of the head's display starts, unless
+ * one is under way, and signals the update done; it reads what the display
+ * shows when it runs. An update while a read is under way waits for it, but
+ * for REIMS_GRAPHICS_PCI_READ_LATE_MS from its start at most: once it is late,
+ * an update is done at once (reims_graphics_pci_read_bound). Each display's
+ * reads are its own.
  */
 static bool reims_graphics_pci_gfx_update(void *opaque)
 {
@@ -2547,6 +2822,9 @@ static bool reims_graphics_pci_gfx_update(void *opaque)
     ReimsGraphicsReadJob *job;
 
     assert(bql_locked());
+    if (head->dmabuf_active) {
+        return true;
+    }
     if (head->reading) {
         return head->read_late;
     }
@@ -2608,6 +2886,7 @@ static bool reims_graphics_pci_read_ended(ReimsGraphicsPCIState *s)
 
 static const GraphicHwOps reims_graphics_pci_console_ops = {
     .gfx_update = reims_graphics_pci_gfx_update,
+    .gl_block = reims_graphics_pci_gl_block,
 };
 
 static void reims_graphics_pci_init(Object *obj)
@@ -2638,8 +2917,18 @@ static void reims_graphics_pci_init(Object *obj)
     s->watch_logs[1].addr = PCI_BAR_UNMAPPED;
     s->pool_pieces = g_ptr_array_new();
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
-        s->heads[i].s = s;
-        s->heads[i].index = i;
+        ReimsGraphicsHead *head = &s->heads[i];
+        uint32_t j;
+
+        head->s = s;
+        head->index = i;
+        qemu_mutex_init(&head->frame_lock);
+        head->displayed_slot = -1;
+        head->inflight_slot = -1;
+        head->pending_slot = -1;
+        for (j = 0; j < RVG_DMABUF_RING_MAX; j++) {
+            head->staged_fds[j] = -1;
+        }
     }
 }
 
@@ -2693,7 +2982,55 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
         s->vm_state = NULL;
     }
     for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
+        RvgDisplayFrame dropped = { 0 };
+        bool had_incoming = false;
+        int32_t fds[RVG_DMABUF_RING_MAX];
+        uint32_t j;
+
         head = &s->heads[i];
+        WITH_QEMU_LOCK_GUARD(&head->frame_lock) {
+            head->frame_closed = true;
+            had_incoming = head->has_incoming;
+            if (had_incoming) {
+                dropped = head->incoming;
+                head->has_incoming = false;
+            }
+            for (j = 0; j < RVG_DMABUF_RING_MAX; j++) {
+                fds[j] = head->staged_fds[j];
+                head->staged_fds[j] = -1;
+                head->staged_gen[j] = 0;
+            }
+        }
+        for (j = 0; j < RVG_DMABUF_RING_MAX; j++) {
+            if (fds[j] >= 0) {
+                close(fds[j]);
+            }
+        }
+        if (had_incoming && s->device) {
+            trace_reims_graphics_frame_release(head->index, dropped.slot_id,
+                                               dropped.generation, "teardown");
+            rvg_graphics_device_release_frame(s->device, head->index,
+                                              dropped.slot_id,
+                                              dropped.generation);
+        }
+        reims_graphics_pci_release_slot(head, &head->pending_slot,
+                                        &head->pending_gen, "teardown");
+        reims_graphics_pci_release_slot(head, &head->inflight_slot,
+                                        &head->inflight_gen, "teardown");
+        reims_graphics_pci_release_slot(head, &head->displayed_slot,
+                                        &head->displayed_gen, "teardown");
+        head->dmabuf_active = false;
+        for (j = 0; j < RVG_DMABUF_RING_MAX; j++) {
+            if (head->dmabufs[j]) {
+                if (head->con) {
+                    qemu_console_gl_release_dmabuf(head->con,
+                                                   head->dmabufs[j]);
+                }
+                qemu_dmabuf_free(head->dmabufs[j]);
+                head->dmabufs[j] = NULL;
+                head->slot_gen[j] = 0;
+            }
+        }
         if (head->con) {
             /*
              * A screendump waiting for the read under way is answered now,
@@ -3262,6 +3599,8 @@ static const VMStateDescription vmstate_reims_graphics_pci = {
 static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(dev);
+    bool window = reims_graphics_window_wanted();
+    bool dmabuf = !window && display_opengl;
     RvgGraphicsCallbacks callbacks = {
         .struct_size = sizeof(callbacks),
         .ctx = s,
@@ -3279,12 +3618,12 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         .pool_add = reims_graphics_pool_add_cb,
         .pool_remove = reims_graphics_pool_remove_cb,
         .scanout_written = reims_graphics_pci_scanout_written_cb,
+        .frame_ready = dmabuf ? reims_graphics_pci_frame_ready_cb : NULL,
     };
     /* Each display's window, its callbacks' ctx the display's head. */
     RvgWindowCallbacks window_callbacks[RVG_GRAPHICS_DISPLAYS_MAX];
     RvgWindowConfig window_configs[RVG_GRAPHICS_DISPLAYS_MAX];
     const RvgWindowConfig *display_windows[RVG_GRAPHICS_DISPLAYS_MAX - 1];
-    bool window = reims_graphics_window_wanted();
     /*
      * The guest's architecture is this QEMU's target: the device answers an
      * arm64 guest's Metal as an Apple silicon Mac's GPU answers where the two
@@ -3328,6 +3667,11 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         error_setg(errp, "%s: displays must be 1 to %d, not %" PRIu32,
                    TYPE_REIMS_GRAPHICS_PCI, RVG_GRAPHICS_DISPLAYS_MAX,
                    s->displays);
+        return;
+    }
+    if (s->refresh_hz < 1 || s->refresh_hz > 500) {
+        error_setg(errp, "%s: refresh-hz must be 1 to 500, not %" PRIu32,
+                   TYPE_REIMS_GRAPHICS_PCI, s->refresh_hz);
         return;
     }
     if (!reims_graphics_parse_resolution(s->resolution, s->displays, sizes,
@@ -3375,6 +3719,7 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
         config.headless_mode_width = sizes[0].x;
         config.headless_mode_height = sizes[0].y;
         config.headless_modes = size_count > 1 ? sizes : NULL;
+        config.headless_refresh_mhz = s->refresh_hz * 1000;
     }
     reims_graphics_pci_check_low_ram();
 
@@ -3441,6 +3786,10 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
     s->event_bh = qemu_bh_new(reims_graphics_event_bh, s);
     s->pool_bh = qemu_bh_new(reims_graphics_pool_bh, s);
     s->watch_bh = qemu_bh_new(reims_graphics_watch_bh, s);
+    for (i = 0; i < s->displays; i++) {
+        s->heads[i].frame_bh = qemu_bh_new(reims_graphics_pci_frame_bh,
+                                           &s->heads[i]);
+    }
     status = rvg_graphics_device_create(&config, &s->device);
     if (status != RVG_OK) {
         error_setg(errp, "%s: rvg_graphics_device_create: %s",
@@ -3590,6 +3939,7 @@ static void reims_graphics_pci_finalize(Object *obj)
 {
     ReimsGraphicsPCIState *s = REIMS_GRAPHICS_PCI(obj);
     ReimsGraphicsEvent *event;
+    uint32_t i;
 
     /* The teardown keeps event_bh for callbacks past it: it goes with s. */
     if (s->event_bh) {
@@ -3615,11 +3965,18 @@ static void reims_graphics_pci_finalize(Object *obj)
         qemu_bh_delete(s->watch_bh);
     }
     qemu_mutex_destroy(&s->watch_lock);
+    for (i = 0; i < RVG_GRAPHICS_DISPLAYS_MAX; i++) {
+        if (s->heads[i].frame_bh) {
+            qemu_bh_delete(s->heads[i].frame_bh);
+        }
+        qemu_mutex_destroy(&s->heads[i].frame_lock);
+    }
 }
 
 static const Property reims_graphics_pci_properties[] = {
     DEFINE_PROP_STRING("resolution", ReimsGraphicsPCIState, resolution),
     DEFINE_PROP_UINT32("displays", ReimsGraphicsPCIState, displays, 1),
+    DEFINE_PROP_UINT32("refresh-hz", ReimsGraphicsPCIState, refresh_hz, 60),
 };
 
 static void reims_graphics_pci_class_init(ObjectClass *klass, const void *data)

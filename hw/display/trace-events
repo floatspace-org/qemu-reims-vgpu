@@ -205,6 +205,10 @@ reims_graphics_pool_remove(uint64_t gpa, uint64_t size, bool ahead, int64_t unma
 reims_graphics_pool_removed(uint64_t gpa) "piece at 0x%"PRIx64" ended"
 reims_graphics_quiesce(const char *where, bool may_exit, int64_t ns) "at the %s: answered %d in %"PRId64" ns"
 reims_graphics_end(const char *where, int status) "at the %s: ends with _exit(%d)"
+reims_graphics_frame_ready(uint32_t display, uint32_t slot, uint64_t gen, uint32_t width, uint32_t height, int32_t fd, bool superseded) "display %u slot %u gen %"PRIu64" %ux%u fd %"PRId32" superseded %d"
+reims_graphics_frame_emit(uint32_t display, uint32_t slot, uint64_t gen, uint32_t width, uint32_t height) "display %u slot %u gen %"PRIu64" %ux%u"
+reims_graphics_frame_release(uint32_t display, uint32_t slot, uint64_t gen, const char *reason) "display %u slot %u gen %"PRIu64" (%s)"
+reims_graphics_gl_block(uint32_t display, bool block, int32_t inflight, int32_t displayed, int32_t pending) "display %u block %d inflight %"PRId32" displayed %"PRId32" pending %"PRId32
 
 # reims-graphics-pci-prefault.c, reims-graphics-pci-kvm.c
 reims_graphics_prefault_helper(unsigned long id, unsigned cpuid_entries, int tsc_khz) "the populate's vCPU %lu made, with vCPU 0's %u CPUID entries and TSC kHz %d"
